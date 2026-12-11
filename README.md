@@ -75,6 +75,10 @@ cd src
 
 - [WorldClock-Win32](../WorldClock-Win32)：Windows 桌面版，纯 Win32 API 实现
 
+## 三平台汇总
+
+Windows / Linux / iOS 三个版本与下载入口：<https://hanyeguguang.github.io>
+
 ## 许可证
 
 [MIT License](LICENSE)，Copyright (c) 2026 寒夜孤光 (HanYeGuGuang)。
