@@ -1,9 +1,6 @@
 /* 世界时钟 for Linux —— 终端界面,NTP 校时,IANA 时区(含夏令时)。
    静态编译后无任何运行时依赖。构建: ./build.sh  */
 #define _GNU_SOURCE
-#ifndef WORLDCLOCK_VERSION
-#define WORLDCLOCK_VERSION "2.0"
-#endif
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
@@ -200,6 +197,65 @@ static void apply_result(void) {
     }
 }
 
+/* ---------- 检查更新 ---------- */
+#define APP_VERSION "2.1"
+/* 更新地址槽:未配置时保持占位符。set_update_url.py 可直接改写已编译的二进制里的这个槽(volatile 防止被编译器折叠)。 */
+static volatile char UPDATE_SLOT[264] = "WCUPDSLThttps://api.github.com/repos/HanYeGuGuang/WorldClock-Linux/releases/latest";   /* 前 8 字节是定位标识,URL 从第 9 字节起,最长 247 */
+static char g_updurl[256];
+
+enum { UPD_NONE = 0, UPD_NEWER, UPD_LATEST, UPD_ERROR, UPD_UNSET };
+static struct { volatile int state; char version[48], url[400], notes[512]; } g_upd;
+static volatile int g_updbusy = 0, g_updsilent = 1;
+
+static int url_ok(const char* u) {            /* 仅 http(s),且只含安全字符(会拼进 shell 命令) */
+    if (strncmp(u, "https://", 8) && strncmp(u, "http://", 7)) return 0;
+    for (; *u; u++)
+        if (!((*u >= '0' && *u <= '9') || (*u >= 'a' && *u <= 'z') || (*u >= 'A' && *u <= 'Z') || strchr(":/._~?=&%-+#@,;", *u))) return 0;
+    return 1;
+}
+static int http_get(const char* url, char* body, int cap) {
+    if (!url_ok(url)) return 0;
+    char cmd[640];
+    snprintf(cmd, sizeof cmd, "curl -fsSL --max-time 6 -A worldclock-linux '%s' 2>/dev/null || wget -qO- -T 6 -U worldclock-linux '%s' 2>/dev/null", url, url);
+    FILE* f = popen(cmd, "r"); if (!f) return 0;
+    int n = (int)fread(body, 1, (size_t)cap - 1, f); body[n] = 0;
+    return pclose(f) == 0 && n > 0;
+}
+static void update_check(void) {              /* 阻塞;结果写入 g_upd */
+    static char body[131072];                  /* GitHub 发布信息含资源列表,可能有十几 KB */
+    g_upd.version[0] = g_upd.url[0] = g_upd.notes[0] = 0;
+    snprintf(g_updurl, sizeof g_updurl, "%.247s", (const char*)UPDATE_SLOT + 8);
+    if (!url_ok(g_updurl)) { g_upd.state = UPD_UNSET; return; }
+    if (!http_get(g_updurl, body, sizeof body) || !json_complete(body) || (!json_str(body, "version", g_upd.version, sizeof g_upd.version) && !json_str(body, "tag_name", g_upd.version, sizeof g_upd.version))) { g_upd.state = UPD_ERROR; return; }
+    if (!json_str(body, "linux", g_upd.url, sizeof g_upd.url) && !json_str(body, "html_url", g_upd.url, sizeof g_upd.url))
+        json_str(body, "url", g_upd.url, sizeof g_upd.url);   /* 先 GitHub 发布页 html_url;其次自建 version.json 的 url(GitHub 的 url 字段是接口地址,不能用) */
+    if (!json_str(body, "notes", g_upd.notes, sizeof g_upd.notes)) json_str(body, "body", g_upd.notes, sizeof g_upd.notes);
+    g_upd.state = ver_newer(g_upd.version, APP_VERSION) ? UPD_NEWER : UPD_LATEST;
+}
+static void* update_thread(void* a) { (void)a; update_check(); g_updbusy = 0; return NULL; }
+static void start_update_check(int silent) {
+    if (g_updbusy) return;
+    g_updbusy = 1; g_updsilent = silent;
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, update_thread, NULL) != 0) g_updbusy = 0;
+    pthread_attr_destroy(&at);
+}
+/* 状态栏文字:自动检查(silent)只在有新版本时才显示 */
+static const char* update_banner(char* buf, size_t n) {
+    switch (g_upd.state) {
+    case UPD_NEWER: {
+        char nt[sizeof g_upd.notes];                           /* 单行显示:换行/制表符换成空格 */
+        for (size_t i = 0; i < sizeof nt; i++) { char c = g_upd.notes[i]; nt[i] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c; }
+        snprintf(buf, n, " ⬆ 发现新版本 v%s(当前 v" APP_VERSION ")%s%s%s%s", ver_show(g_upd.version), g_upd.url[0] ? ":" : "", g_upd.url,
+                 nt[0] ? " — " : "", nt); return buf;
+    }
+    case UPD_LATEST: if (!g_updsilent) { snprintf(buf, n, " 已是最新版本 v" APP_VERSION); return buf; } break;
+    case UPD_ERROR: if (!g_updsilent) { snprintf(buf, n, " 检查更新失败(未联网或更新地址不可用)"); return buf; } break;
+    case UPD_UNSET: if (!g_updsilent) { snprintf(buf, n, " 未配置更新地址(见 set_update_url.py)"); return buf; } break;
+    }
+    return NULL;
+}
+
 /* ---------- 配置 ---------- */
 static void cfg_path(char* out, size_t n) {
     const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
@@ -298,7 +354,7 @@ static void render(void) {
 
     restore_tz();
     struct tm lt; localtime_r(&t, &lt);
-    snprintf(buf, sizeof buf, " 世界时钟   r 立即同步 · s/S 切换时间源 · a 自动 · ↑↓/PgUp/PgDn 滚动 · q 退出");
+    snprintf(buf, sizeof buf, " 世界时钟 v" APP_VERSION "   r 同步 · s/S 时间源 · a 自动 · u 检查更新 · ↑↓ 滚动 · q 退出");
     fit(l, buf, cols, 1); fa("%s%s%s\x1b[K\r\n", C("\x1b[7m"), l, C("\x1b[0m"));
     fa("\x1b[K\r\n");
     snprintf(buf, sizeof buf, " 本机时间  %s%02d:%02d:%02d%s   %d年%d月%d日 星期%s   %s (UTC%c%02ld:%02ld)", C("\x1b[1;36m"), lt.tm_hour,
@@ -310,9 +366,11 @@ static void render(void) {
     fit(l, buf, cols, 0); fa("%s%s%s\x1b[K\r\n", C("\x1b[2m"), l, C("\x1b[0m"));
     snprintf(buf, sizeof buf, " %s", g_status); fit(l, buf, cols, 0);
     fa("%s%s%s\x1b[K\r\n", g_statusOk == 1 ? C("\x1b[32m") : (g_statusOk == 2 ? C("\x1b[31m") : C("\x1b[2m")), l, C("\x1b[0m"));
+    char ub[1100]; const char* banner = update_banner(ub, sizeof ub); int extra = banner ? 1 : 0;
+    if (banner) { fit(l, banner, cols, 0); fa("%s%s%s\x1b[K\r\n", g_upd.state == UPD_NEWER ? C("\x1b[1;33m") : C("\x1b[2m"), l, C("\x1b[0m")); }
     fa("%s", C("\x1b[2m")); for (int i = 0; i < cols; i++) fa("─"); fa("%s\x1b[K\r\n", C("\x1b[0m"));
 
-    int avail = rows - 6; if (avail < 1) avail = 1;
+    int avail = rows - 6 - extra; if (avail < 1) avail = 1;
     int maxs = NCITIES - avail; if (maxs < 0) maxs = 0;
     if (g_scroll > maxs) g_scroll = maxs;
     if (g_scroll < 0) g_scroll = 0;
@@ -341,16 +399,23 @@ static int ms_to_next_sec(void) {
 }
 
 int main(int argc, char** argv) {
-    int once = 0, nosync = 0;
+    int once = 0, nosync = 0, check_only = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) { printf("worldclock %s\n", WORLDCLOCK_VERSION); return 0; }
-        else if (!strcmp(argv[i], "--once")) once = 1;
+        if (!strcmp(argv[i], "--once")) once = 1;
         else if (!strcmp(argv[i], "--no-sync")) nosync = 1;
         else if (!strcmp(argv[i], "--list")) { for (int k = 0; k < NSERVERS; k++) printf("%2d  %-22s %s\n", k + 1, SERVERS[k].name, SERVERS[k].host); return 0; }
+        else if (!strcmp(argv[i], "--version")) { printf("worldclock " APP_VERSION "\n"); return 0; }
+        else if (!strcmp(argv[i], "--check-update")) check_only = 1;
+        else if (!strcmp(argv[i], "--update-url") && i + 1 < argc) { snprintf((char*)UPDATE_SLOT + 8, 248, "%s", argv[++i]); }
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) g_custom_host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) g_custom_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--server") && i + 1 < argc) { int v = atoi(argv[++i]); if (v >= 0 && v <= NSERVERS) g_sel = v; }
-        else { printf("用法: worldclock [--once] [--no-sync] [--server N] [--host 主机 [--port 端口]] [--list] [--version]\n  无参数:交互界面(r 同步, s 切换时间源, q 退出)\n  --once     校时后输出一次即退出\n  --no-sync  不联网,只用本机时间\n  --server N 指定 NTP 服务器编号(0=自动,见 --list)\n"); return !strcmp(argv[i], "--help") ? 0 : 1; }
+        else { printf("用法: worldclock [--check-update] [--update-url URL] [--version] [--once] [--no-sync] [--server N] [--host 主机 [--port 端口]] [--list]\n  无参数:交互界面(r 同步, s 切换时间源, q 退出)\n  --once     校时后输出一次即退出\n  --no-sync  不联网,只用本机时间\n  --server N 指定 NTP 服务器编号(0=自动,见 --list)\n"); return !strcmp(argv[i], "--help") ? 0 : 1; }
+    }
+    if (check_only) {                          /* 退出码:0 已是最新,10 有新版本,2 失败/未配置 */
+        update_check(); g_updsilent = 0; char ub[1100]; const char* b = update_banner(ub, sizeof ub);
+        printf("%s\n", b ? b + 1 : "无结果");
+        return g_upd.state == UPD_NEWER ? 10 : (g_upd.state == UPD_LATEST ? 0 : 2);
     }
     const char* o = getenv("TZ"); if (o) g_origTZ = strdup(o);
     if (getenv("NO_COLOR")) g_color = 0;
@@ -369,6 +434,7 @@ int main(int argc, char** argv) {
     }
 
     term_raw();
+    start_update_check(1);
     if (!nosync) start_sync(); else snprintf(g_status, sizeof g_status, "已禁用校时,使用本机系统时间");
     time_t last_auto = time(NULL);
     for (;;) {
@@ -386,6 +452,7 @@ int main(int argc, char** argv) {
                 else if (c == 's' || c == '\t') { g_sel = (g_sel + 1) % (NSERVERS + 1); cfg_save(); if (!nosync) start_sync(); }
                 else if (c == 'S') { g_sel = (g_sel + NSERVERS) % (NSERVERS + 1); cfg_save(); if (!nosync) start_sync(); }
                 else if (c == 'a' || c == 'A') { g_sel = 0; cfg_save(); if (!nosync) start_sync(); }
+                else if (c == 'u' || c == 'U') start_update_check(0);
                 else if (c == 'j') g_scroll++;
                 else if (c == 'k') g_scroll--;
                 else if (c == 27 && i + 2 < n + 0 && b[i + 1] == '[') {
